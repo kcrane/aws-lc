@@ -1,0 +1,7 @@
+cmd: bssl isfips
+1
+rc_isfips=0
+
+cmd: bssl sha256sum /etc/hosts
+757fce4f41c12c8aaa78f57000bd4e2912e29c9091fd204da4db8283cdc0cb36  /etc/hosts
+rc_sha=0

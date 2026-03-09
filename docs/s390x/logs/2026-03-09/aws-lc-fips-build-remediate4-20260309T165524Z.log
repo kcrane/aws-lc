@@ -1,0 +1,43 @@
+[  0%] Built target boringssl_prefix_symbols
+[  2%] Built target jitterentropy
+[  3%] Built target fipsmodule
+[  3%] Built target bcm_c_generated_asm
+[  4%] Generating delocate
+[ 73%] Built target crypto_objects
+[ 73%] Generating bcm-delocated.S
+[ 73%] Building ASM object crypto/fipsmodule/CMakeFiles/bcm_hashunset.dir/bcm-delocated.S.o
+[ 73%] Linking C static library libbcm_hashunset.a
+[ 73%] Built target bcm_hashunset
+[ 73%] Generating bcm.o
+[ 74%] Built target bcm_o_target
+[ 74%] Linking C static library libcrypto.a
+[ 74%] Built target crypto
+[ 86%] Built target ssl
+[ 86%] Linking CXX executable bssl
+[ 87%] Linking CXX executable openssl
+[ 92%] Built target bssl
+[100%] Built target openssl
+Usage: ./build-fips-s390x/tool/bssl COMMAND
+
+Available commands:
+    ciphers
+    client
+    isfips
+    generate-ech
+    generate-ed25519
+    genrsa
+    md5sum
+    pkcs12
+    rand
+    s_client
+    s_server
+    server
+    sha1sum
+    sha224sum
+    sha256sum
+    sha384sum
+    sha512sum
+    sha512256sum
+    sign
+    speed
+    version
