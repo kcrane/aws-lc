@@ -59,6 +59,7 @@ var delocateTests = []delocateTest{
 	{"x86_64-FourArg", nil, []string{"in.s"}, "out.s", true},
 	{"x86_64-Relro", nil, []string{"in.s"}, "out.s", true},
 	{"aarch64-Basic", nil, []string{"in.s"}, "out.s", true},
+	{"s390x-Basic", nil, []string{"in.s"}, "out.s", true},
 }
 
 func TestDelocate(t *testing.T) {

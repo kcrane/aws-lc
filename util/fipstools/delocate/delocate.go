@@ -58,6 +58,7 @@ const (
 	ppc64le processorType = iota + 1
 	x86_64
 	aarch64
+	s390x
 )
 
 // represents a unique symbol for an occurrence of OPENSSL_ia32cap_P.
@@ -126,6 +127,8 @@ type delocation struct {
 	gotOffsetsNeeded map[string]struct{}
 	// gotOffOffsetsNeeded contains the symbols whose @GOTOFF offsets are needed.
 	gotOffOffsetsNeeded map[string]struct{}
+	// gotEntSymbolsNeeded maps synthetic @GOTENT slot symbol names to their targets.
+	gotEntSymbolsNeeded map[string]string
 
 	currentInput inputFile
 }
@@ -195,6 +198,8 @@ func (d *delocation) processInput(input inputFile) (err error) {
 				statement, err = d.processPPCInstruction(statement, node.up)
 			case aarch64:
 				statement, err = d.processAarch64Instruction(statement, node.up)
+			case s390x:
+				statement, err = d.processS390xInstruction(statement, node.up)
 			default:
 				panic("unknown processor")
 			}
@@ -590,12 +595,12 @@ func (d *delocation) processAarch64Instruction(statement, instruction *node32) (
 			symbol = d.contents(argNodes[1].up)
 		case ruleMemoryRef:
 			assertNodeType(argNodes[1].up, ruleSymbolRef)
-			node, empty := d.gatherOffsets(argNodes[1].up.up, "")
+			node, empty, _ := d.gatherOffsets(argNodes[1].up.up, "")
 			if len(empty) != 0 {
 				panic("prefix offsets found for adrp")
 			}
 			symbol = d.contents(node)
-			_, offset = d.gatherOffsets(node.next, "")
+			_, offset, _ = d.gatherOffsets(node.next, "")
 		default:
 			panic("Unhandled adrp argument type " + rul3s[argNodes[1].pegRule])
 		}
@@ -951,16 +956,37 @@ func (d *delocation) loadFromTOC(w stringWriter, symbol, offset, dest string) wr
 	}
 }
 
-func (d *delocation) gatherOffsets(symRef *node32, offsets string) (*node32, string) {
-	for symRef != nil && symRef.pegRule == ruleOffset {
-		offset := d.contents(symRef)
-		if offset[0] != '+' && offset[0] != '-' {
-			offset = "+" + offset
+func (d *delocation) gatherOffsets(symRef *node32, offsets string) (*node32, string, bool) {
+	changed := false
+	for symRef != nil {
+		offsetNode := symRef
+		if symRef.pegRule == ruleSymbolOffset {
+			offsetNode = symRef.up
 		}
-		offsets = offsets + offset
+		if offsetNode == nil || (offsetNode.pegRule != ruleOffset && offsetNode.pegRule != ruleSymbolDelta) {
+			break
+		}
+
+		offset := d.contents(offsetNode)
+		if offsetNode.pegRule == ruleOffset {
+			if offset[0] != '+' && offset[0] != '-' {
+				offset = "+" + offset
+			}
+		} else {
+			sign := offset[:1]
+			symbol := offset[1:]
+			if strings.HasPrefix(symbol, ".L") {
+				mapped := d.mapLocalSymbol(symbol)
+				if mapped != symbol {
+					changed = true
+				}
+				offset = sign + mapped
+			}
+		}
+		offsets += offset
 		symRef = symRef.next
 	}
-	return symRef, offsets
+	return symRef, offsets, changed
 }
 
 func (d *delocation) parseMemRef(memRef *node32) (symbol, offset, section string, didChange, symbolIsLocal bool, nextRef *node32) {
@@ -972,7 +998,9 @@ func (d *delocation) parseMemRef(memRef *node32) (symbol, offset, section string
 	nextRef = memRef.next
 
 	// (Offset* '+')?
-	symRef, offset = d.gatherOffsets(symRef, offset)
+	var changed bool
+	symRef, offset, changed = d.gatherOffsets(symRef, offset)
+	didChange = didChange || changed
 
 	// (LocalSymbol / SymbolName)
 	symbol = d.contents(symRef)
@@ -987,7 +1015,8 @@ func (d *delocation) parseMemRef(memRef *node32) (symbol, offset, section string
 	symRef = symRef.next
 
 	// Offset*
-	symRef, offset = d.gatherOffsets(symRef, offset)
+	symRef, offset, changed = d.gatherOffsets(symRef, offset)
+	didChange = didChange || changed
 
 	// ('@' Section / Offset*)?
 	if symRef != nil {
@@ -995,7 +1024,8 @@ func (d *delocation) parseMemRef(memRef *node32) (symbol, offset, section string
 		section = d.contents(symRef)
 		symRef = symRef.next
 
-		symRef, offset = d.gatherOffsets(symRef, offset)
+		symRef, offset, changed = d.gatherOffsets(symRef, offset)
+		didChange = didChange || changed
 	}
 
 	if symRef != nil {
@@ -1207,6 +1237,103 @@ Args:
 		wrappers.do(func() {
 			d.output.WriteString(replacement)
 		})
+	} else {
+		d.writeNode(statement)
+	}
+
+	return statement, nil
+}
+
+func gotEntSlotName(symbol string) string {
+	replacer := strings.NewReplacer("@", "_", ".", "_", "-", "_", "+", "_")
+	return ".Lboringssl_gotent_" + replacer.Replace(symbol)
+}
+
+func (d *delocation) processS390xInstruction(statement, instruction *node32) (*node32, error) {
+	assertNodeType(instruction, ruleInstructionName)
+	instructionName := d.contents(instruction)
+
+	argNodes := instructionArgs(instruction.next)
+
+	var args []string
+	changed := false
+
+	for _, arg := range argNodes {
+		fullArg := arg
+		isIndirect := false
+
+		if arg.pegRule == ruleIndirectionIndicator {
+			arg = arg.next
+			isIndirect = true
+		}
+
+		switch arg.pegRule {
+		case ruleRegisterOrConstant, ruleLocalLabelRef:
+			args = append(args, d.contents(fullArg))
+
+		case ruleMemoryRef:
+			symbol, offset, section, didChange, symbolIsLocal, memRef := d.parseMemRef(arg.up)
+			changed = changed || didChange
+
+			if len(symbol) > 0 {
+				_, knownSymbol := d.symbols[symbol]
+				if knownSymbol {
+					symbol = localTargetName(symbol)
+					changed = true
+				}
+
+				if section == "PLT" {
+					if !knownSymbol && !symbolIsLocal && !isSynthesized(symbol, s390x) {
+						d.redirectors[symbol+"@"+section] = redirectorName(symbol)
+						symbol = redirectorName(symbol)
+					}
+					section = ""
+					changed = true
+				}
+			}
+
+			if section == "GOTENT" {
+				if instructionName != "lgrl" {
+					return nil, fmt.Errorf("can't process %q instruction with @GOTENT", instructionName)
+				}
+				slotName := gotEntSlotName(symbol)
+				d.gotEntSymbolsNeeded[slotName] = symbol
+				symbol = slotName
+				section = ""
+				changed = true
+			}
+
+			if section != "" && section != "tls" {
+				return nil, fmt.Errorf("Unknown section type %q", section)
+			}
+
+			argStr := ""
+			if isIndirect {
+				argStr += "*"
+			}
+			argStr += symbol
+			if len(offset) > 0 {
+				argStr += offset
+			}
+			if len(section) > 0 {
+				argStr += "@"
+				argStr += section
+			}
+
+			for ; memRef != nil; memRef = memRef.next {
+				argStr += d.contents(memRef)
+			}
+			args = append(args, argStr)
+
+		default:
+			panic(fmt.Sprintf("unknown instruction argument type %q", rul3s[arg.pegRule]))
+		}
+	}
+
+	if changed {
+		d.writeCommentedNode(statement)
+		replacement := "\t" + instructionName + "\t" + strings.Join(args, ", ") + "\n"
+		d.output.WriteString(replacement)
 	} else {
 		d.writeNode(statement)
 	}
@@ -2305,6 +2432,7 @@ func transform(w stringWriter, includes []string, inputs []inputFile, startEndDe
 		gotExternalsNeeded:       make(map[string]struct{}),
 		gotOffsetsNeeded:         make(map[string]struct{}),
 		gotOffOffsetsNeeded:      make(map[string]struct{}),
+		gotEntSymbolsNeeded:      make(map[string]string),
 	}
 
 	w.WriteString(".text\n")
@@ -2392,6 +2520,11 @@ func transform(w stringWriter, includes []string, inputs []inputFile, startEndDe
 			w.WriteString(".type " + redirector + ", @function\n")
 			w.WriteString(redirector + ":\n")
 			w.WriteString("\tjmp\t" + name + "\n")
+
+		case s390x:
+			w.WriteString(".type " + redirector + ", @function\n")
+			w.WriteString(redirector + ":\n")
+			w.WriteString("\tjg " + name + "\n")
 		}
 	}
 
@@ -2425,6 +2558,12 @@ func transform(w stringWriter, includes []string, inputs []inputFile, startEndDe
 				w.WriteString("\tadd x0, x0, :lo12:" + target + "\n")
 				w.WriteString("\tret\n")
 			})
+
+		case s390x:
+			w.WriteString(".type " + funcName + ", @function\n")
+			w.WriteString(funcName + ":\n")
+			w.WriteString("\tlarl %r2, " + target + "\n")
+			w.WriteString("\tbr %r14\n")
 		}
 	}
 
@@ -2509,6 +2648,17 @@ func transform(w stringWriter, includes []string, inputs []inputFile, startEndDe
 		for _, name := range sortedSet(d.gotOffOffsetsNeeded) {
 			w.WriteString(".Lboringssl_gotoff_" + name + ":\n")
 			w.WriteString("\t.quad " + name + "@GOTOFF\n")
+		}
+
+	case s390x:
+		slotNames := sortedSetMap(d.gotEntSymbolsNeeded)
+		for _, slotName := range slotNames {
+			target := d.gotEntSymbolsNeeded[slotName]
+			w.WriteString(".balign 8\n")
+			w.WriteString(".type " + slotName + ", @object\n")
+			w.WriteString(".size " + slotName + ", 8\n")
+			w.WriteString(slotName + ":\n")
+			w.WriteString("\t.quad " + target + "\n")
 		}
 	}
 
@@ -2902,6 +3052,8 @@ func detectProcessor(input inputFile) processorType {
 			return ppc64le
 		case "str", "bl", "ldr", "st1":
 			return aarch64
+		case "larl", "brasl", "lgrl", "stg":
+			return s390x
 		}
 	}
 
@@ -2909,6 +3061,15 @@ func detectProcessor(input inputFile) processorType {
 }
 
 func sortedSet(m map[string]struct{}) []string {
+	ret := make([]string, 0, len(m))
+	for key := range m {
+		ret = append(ret, key)
+	}
+	sort.Strings(ret)
+	return ret
+}
+
+func sortedSetMap(m map[string]string) []string {
 	ret := make([]string, 0, len(m))
 	for key := range m {
 		ret = append(ret, key)

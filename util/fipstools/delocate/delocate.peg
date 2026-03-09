@@ -107,7 +107,9 @@ MemoryRef <- (SymbolRef BaseIndexScale /
               SegmentRegister Offset /
               ARMBaseIndexScale /
               BaseIndexScale)
-SymbolRef <- (Offset* '+')? (LocalSymbol / SymbolName) Offset* ('@' Section Offset*)?
+SymbolRef <- (Offset* '+')? (LocalSymbol / SymbolName) SymbolOffset* ('@' Section SymbolOffset*)?
+SymbolOffset <- Offset / SymbolDelta
+SymbolDelta <- [+\-] (LocalSymbol / SymbolName)
 Low12BitsSymbolRef <- ":lo12:" (LocalSymbol / SymbolName) Offset?
 ARMBaseIndexScale <- '[' ARMRegister (',' WS? (('#'? Offset (('*' [0-9]+) / ('*' '(' [0-9]+ Operator [0-9]+ ')') / (('+' [0-9]+)*))? ) / ('#'? ARMGOTLow12) / ('#'? Low12BitsSymbolRef) / ARMRegister) (',' WS? ARMConstantTweak)?)? ']' ARMPostincrement?
 ARMGOTLow12 <- ":got_lo12:" SymbolName
@@ -122,9 +124,10 @@ S2nBignumHelper <- '(' [0-9]+ WS? OffsetOperator WS? [0-9]+ ')' WS? OffsetOperat
 Offset <- '+'? '-'? (("0b" [01]+) /
                      ("0x" [[0-9A-F]]+) /
                      ([0-9]+ WS OffsetOperator [0-9]+ /
-                      [0-9]+ ( OffsetOperator '(' [0-9]+ OffsetOperator [0-9]+ ')' )? /
-                      [0-9]+ ( OffsetOperator [0-9]+ OffsetOperator [0-9]+ )? /
-                      [0-9]+ ( OffsetOperator [0-9]+ )? /
+                      [0-9]+ OffsetOperator '(' [0-9]+ OffsetOperator [0-9]+ ')' /
+                      [0-9]+ OffsetOperator [0-9]+ OffsetOperator [0-9]+ /
+                      [0-9]+ OffsetOperator [0-9]+ /
+                      [0-9]+ /
                       S2nBignumHelper S2nBignumHelper (S2nBignumHelper ([0-9]+ OffsetOperator)? [0-9]+ OffsetOperator)? [0-9]+ /
                       S2nBignumHelper [0-9]+ ((WS? OffsetOperator [0-9]+ (WS? OffsetOperator [0-9]+)?) / (!'x')) /
                       S2nBignumHelper /
