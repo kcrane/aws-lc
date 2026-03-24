@@ -60,6 +60,8 @@ var delocateTests = []delocateTest{
 	{"x86_64-Relro", nil, []string{"in.s"}, "out.s", true},
 	{"aarch64-Basic", nil, []string{"in.s"}, "out.s", true},
 	{"s390x-Basic", nil, []string{"in.s"}, "out.s", true},
+	{"s390x-BSS", nil, []string{"in.s"}, "out.s", true},
+	{"s390x-EXRL", nil, []string{"in.s"}, "out.s", true},
 }
 
 func TestDelocate(t *testing.T) {
@@ -106,5 +108,20 @@ func TestDelocate(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDetectProcessorInputs(t *testing.T) {
+	inputs := []inputFile{
+		{index: 0, path: filepath.Join(*testDataDir, "s390x-DetectLaterInput", "in1.s")},
+		{index: 1, path: filepath.Join(*testDataDir, "s390x-DetectLaterInput", "in2.s")},
+	}
+
+	if err := parseInputs(inputs, nil); err != nil {
+		t.Fatalf("parseInputs failed: %s", err)
+	}
+
+	if got := detectProcessorInputs(inputs); got != s390x {
+		t.Fatalf("detectProcessorInputs() = %v, want %v", got, s390x)
 	}
 }

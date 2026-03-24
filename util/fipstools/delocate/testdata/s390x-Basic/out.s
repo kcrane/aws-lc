@@ -49,7 +49,108 @@ foo:
 # WAS brasl %r14, memcpy@PLT
 	brasl	%r14, .Lbcm_redirector_memcpy
 # WAS lgrl %r1, OPENSSL_cleanse@GOTENT
-	lgrl	%r1, .Lboringssl_gotent_OPENSSL_cleanse
+	lay %r15, -8(%r15)
+	stg	%r2, 0(%r15)
+	brasl	%r1, .Lbcm_s390x_lgrl_OPENSSL_cleanse_GOTENT
+	lgr	%r1, %r2
+	lg	%r2, 0(%r15)
+	lay %r15, 8(%r15)
+# WAS lgrl %r2, free@GOT
+	lay %r15, -8(%r15)
+	stg	%r1, 0(%r15)
+	brasl	%r1, .Lbcm_s390x_lgrl_free_GOT
+	lg	%r1, 0(%r15)
+	lay %r15, 8(%r15)
+# WAS clgrl %r2, free@GOT
+	lay %r15, -16(%r15)
+	stg	%r1, 0(%r15)
+	stg	%r2, 8(%r15)
+	brasl	%r1, .Lbcm_s390x_lgrl_free_GOT
+	lgr	%r1, %r2
+	lg	%r2, 8(%r15)
+	clgr	%r2, %r1
+	lg	%r1, 0(%r15)
+	lay %r15, 16(%r15)
+# WAS larl %r3, free@GOT
+	lay %r15, -16(%r15)
+	stg	%r1, 0(%r15)
+	stg	%r2, 8(%r15)
+	brasl	%r1, .Lbcm_s390x_larl_free_GOT
+	lgr	%r3, %r2
+	lg	%r2, 8(%r15)
+	lg	%r1, 0(%r15)
+	lay %r15, 16(%r15)
+# WAS lgrl %r4, bar@GOT
+	lay %r15, -16(%r15)
+	stg	%r1, 0(%r15)
+	stg	%r2, 8(%r15)
+	larl	%r1, .Lboringssl_gotent__Lbar_local_target
+	lg	%r2, 0(%r1)
+	lay	%r4, 0(%r1,%r2)
+	lg	%r2, 8(%r15)
+	lg	%r1, 0(%r15)
+	lay %r15, 16(%r15)
+# WAS larl %r5, bar@GOT
+	larl	%r5, .Lboringssl_gotent__Lbar_local_target
+# WAS lgrl %r0, bar@GOT
+	lay %r15, -16(%r15)
+	stg	%r1, 0(%r15)
+	stg	%r2, 8(%r15)
+	larl	%r1, .Lboringssl_gotent__Lbar_local_target
+	lg	%r2, 0(%r1)
+	lay	%r0, 0(%r1,%r2)
+	lg	%r2, 8(%r15)
+	lg	%r1, 0(%r15)
+	lay %r15, 16(%r15)
+# WAS clgrl %r0, bar@GOT
+	lay %r15, -16(%r15)
+	stg	%r1, 0(%r15)
+	stg	%r2, 8(%r15)
+	larl	%r1, .Lboringssl_gotent__Lbar_local_target
+	lg	%r2, 0(%r1)
+	lay	%r1, 0(%r1,%r2)
+	clgr	%r0, %r1
+	lg	%r2, 8(%r15)
+	lg	%r1, 0(%r15)
+	lay %r15, 16(%r15)
+	br %r14
+
+.globl bar
+.type bar, @function
+.Lbar_local_target:
+bar:
+	br %r14
+
+.globl chooser
+.type chooser, @function
+.Lchooser_local_target:
+chooser:
+# WAS larl %r2, bar@GOT
+	larl	%r2, .Lboringssl_gotent__Lbar_local_target
+# WAS lgrl %r1, baz@GOT
+	lay %r15, -16(%r15)
+	stg	%r2, 0(%r15)
+	stg	%r3, 8(%r15)
+	larl	%r2, .Lboringssl_gotent__Lbaz_local_target
+	lg	%r3, 0(%r2)
+	lay	%r1, 0(%r2,%r3)
+	lg	%r3, 8(%r15)
+	lg	%r2, 0(%r15)
+	lay %r15, 16(%r15)
+# WAS locge %r1, 0(%r2)
+	lay %r15, -8(%r15)
+	stg	%r3, 0(%r15)
+	lg	%r3, 0(%r2)
+	lay	%r3, 0(%r2,%r3)
+	locgre	%r1, %r3
+	lg	%r3, 0(%r15)
+	lay %r15, 8(%r15)
+	br %r1
+
+.globl baz
+.type baz, @function
+.Lbaz_local_target:
+baz:
 	br %r14
 
 # WAS .section .rodata
@@ -62,11 +163,32 @@ foo:
 .text
 .loc 1 2 0
 BORINGSSL_bcm_text_end:
+.balign 2
 .type .Lbcm_redirector_memcpy, @function
 .Lbcm_redirector_memcpy:
 	jg memcpy@PLT
+.balign 2
+.type .Lbcm_s390x_larl_free_GOT, @function
+.Lbcm_s390x_larl_free_GOT:
+	larl %r2, free@GOT
+	br %r1
+.balign 2
+.type .Lbcm_s390x_lgrl_OPENSSL_cleanse_GOTENT, @function
+.Lbcm_s390x_lgrl_OPENSSL_cleanse_GOTENT:
+	lgrl %r2, OPENSSL_cleanse@GOTENT
+	br %r1
+.balign 2
+.type .Lbcm_s390x_lgrl_free_GOT, @function
+.Lbcm_s390x_lgrl_free_GOT:
+	lgrl %r2, free@GOT
+	br %r1
 .balign 8
-.type .Lboringssl_gotent_OPENSSL_cleanse, @object
-.size .Lboringssl_gotent_OPENSSL_cleanse, 8
-.Lboringssl_gotent_OPENSSL_cleanse:
-	.quad OPENSSL_cleanse
+.type .Lboringssl_gotent__Lbar_local_target, @object
+.size .Lboringssl_gotent__Lbar_local_target, 8
+.Lboringssl_gotent__Lbar_local_target:
+	.quad .Lbar_local_target-.Lboringssl_gotent__Lbar_local_target
+.balign 8
+.type .Lboringssl_gotent__Lbaz_local_target, @object
+.size .Lboringssl_gotent__Lbaz_local_target, 8
+.Lboringssl_gotent__Lbaz_local_target:
+	.quad .Lbaz_local_target-.Lboringssl_gotent__Lbaz_local_target

@@ -48,6 +48,12 @@ type inputFile struct {
 	ast *node32
 }
 
+type s390xGotHelper struct {
+	symbol      string
+	section     string
+	instruction string
+}
+
 type stringWriter interface {
 	WriteString(string) (int, error)
 }
@@ -127,8 +133,23 @@ type delocation struct {
 	gotOffsetsNeeded map[string]struct{}
 	// gotOffOffsetsNeeded contains the symbols whose @GOTOFF offsets are needed.
 	gotOffOffsetsNeeded map[string]struct{}
-	// gotEntSymbolsNeeded maps synthetic @GOTENT slot symbol names to their targets.
-	gotEntSymbolsNeeded map[string]string
+	// gotValueSymbolsNeeded maps synthetic s390x relative-literal slot symbol
+	// names to their targets. These slots hold PC-relative deltas for local
+	// lgrl/clgrl @GOT rewrites so the code can materialize full addresses without
+	// leaving absolute relocations in the hashed module.
+	gotValueSymbolsNeeded map[string]string
+	// s390xGotHelpersNeeded maps helper symbol names to helper specifications for
+	// external s390x GOT references. These helpers live outside the hashed module
+	// range so final link-time GOT relocations do not invalidate the recorded
+	// FIPS hash.
+	s390xGotHelpersNeeded map[string]s390xGotHelper
+	// s390xLocalGotSlotRegs tracks registers that currently hold the address of a
+	// synthetic local @GOT delta slot. Some later conditional loads must be
+	// rewritten to materialize the full target address from that slot.
+	s390xLocalGotSlotRegs map[string]struct{}
+	// s390xExrlTargets records local labels targeted by EXRL. GNU as requires
+	// these targets to be aligned so the relative offset is encodable.
+	s390xExrlTargets map[string]struct{}
 
 	currentInput inputFile
 }
@@ -426,6 +447,15 @@ func (d *delocation) processLabelContainingDirective(statement, directive *node3
 
 func (d *delocation) processLabel(statement, label *node32) (*node32, error) {
 	symbol := d.contents(label)
+	emittedSymbol := symbol
+	if label.pegRule == ruleLocalSymbol {
+		emittedSymbol = d.mapLocalSymbol(symbol)
+	}
+	if d.processor == s390x {
+		if _, ok := d.s390xExrlTargets[emittedSymbol]; ok {
+			d.output.WriteString("\t.balign 4\n")
+		}
+	}
 
 	switch label.pegRule {
 	case ruleLocalLabel:
@@ -433,7 +463,7 @@ func (d *delocation) processLabel(statement, label *node32) (*node32, error) {
 	case ruleLocalSymbol:
 		// symbols need to be mapped so that local symbols from two
 		// different .s inputs don't collide.
-		d.output.WriteString(d.mapLocalSymbol(symbol) + ":\n")
+		d.output.WriteString(emittedSymbol + ":\n")
 	case ruleSymbolName:
 		d.output.WriteString(localTargetName(symbol) + ":\n")
 		d.writeNode(statement)
@@ -1244,9 +1274,67 @@ Args:
 	return statement, nil
 }
 
-func gotEntSlotName(symbol string) string {
+func gotValueSlotName(symbol string) string {
 	replacer := strings.NewReplacer("@", "_", ".", "_", "-", "_", "+", "_")
 	return ".Lboringssl_gotent_" + replacer.Replace(symbol)
+}
+
+func s390xGotHelperName(symbol, section, instruction string) string {
+	replacer := strings.NewReplacer("@", "_", ".", "_", "-", "_", "+", "_")
+	return ".Lbcm_s390x_" + instruction + "_" + replacer.Replace(symbol) + "_" + section
+}
+
+func s390xTempRegister(avoid []string) string {
+	candidates := []string{"%r1", "%r2", "%r3", "%r4", "%r5"}
+
+NextCandidate:
+	for _, candidate := range candidates {
+		for _, avoidReg := range avoid {
+			if candidate == avoidReg {
+				continue NextCandidate
+			}
+		}
+		return candidate
+	}
+
+	panic("too many excluded s390x registers")
+}
+
+func s390xIndexRegister(avoid []string) string {
+	candidates := []string{"%r1", "%r2", "%r3", "%r4", "%r5"}
+
+NextCandidate:
+	for _, candidate := range candidates {
+		for _, avoidReg := range avoid {
+			if candidate == avoidReg {
+				continue NextCandidate
+			}
+		}
+		return candidate
+	}
+
+	panic("too many excluded s390x index registers")
+}
+
+func s390xTrackedLocalGotSlotBaseReg(arg string) (string, bool) {
+	if !strings.HasPrefix(arg, "0(") || !strings.HasSuffix(arg, ")") || strings.Contains(arg, ",") {
+		return "", false
+	}
+
+	reg := strings.TrimSuffix(strings.TrimPrefix(arg, "0("), ")")
+	if !strings.HasPrefix(reg, "%r") {
+		return "", false
+	}
+
+	return reg, true
+}
+
+func s390xConditionalLoadRegInstruction(name string) (string, bool) {
+	if !strings.HasPrefix(name, "locg") || strings.HasPrefix(name, "locgr") {
+		return "", false
+	}
+
+	return "locgr" + strings.TrimPrefix(name, "locg"), true
 }
 
 func (d *delocation) processS390xInstruction(statement, instruction *node32) (*node32, error) {
@@ -1257,6 +1345,12 @@ func (d *delocation) processS390xInstruction(statement, instruction *node32) (*n
 
 	var args []string
 	changed := false
+	localGotValueRewrite := false
+	externalGotHelperRewrite := false
+	localGotConditionalLoadRewrite := false
+	trackLocalGotSlotReg := false
+	localGotConditionalLoadBaseReg := ""
+	localGotConditionalLoadRegInstruction := ""
 
 	for _, arg := range argNodes {
 		fullArg := arg
@@ -1273,10 +1367,13 @@ func (d *delocation) processS390xInstruction(statement, instruction *node32) (*n
 
 		case ruleMemoryRef:
 			symbol, offset, section, didChange, symbolIsLocal, memRef := d.parseMemRef(arg.up)
+			_, knownSymbol := d.symbols[symbol]
 			changed = changed || didChange
+			if instructionName == "exrl" && symbolIsLocal && section == "" && len(offset) == 0 && memRef == nil {
+				d.s390xExrlTargets[symbol] = struct{}{}
+			}
 
 			if len(symbol) > 0 {
-				_, knownSymbol := d.symbols[symbol]
 				if knownSymbol {
 					symbol = localTargetName(symbol)
 					changed = true
@@ -1292,14 +1389,32 @@ func (d *delocation) processS390xInstruction(statement, instruction *node32) (*n
 				}
 			}
 
-			if section == "GOTENT" {
-				if instructionName != "lgrl" {
-					return nil, fmt.Errorf("can't process %q instruction with @GOTENT", instructionName)
+			if section == "GOT" || section == "GOTENT" {
+				if instructionName != "lgrl" && instructionName != "clgrl" && instructionName != "larl" {
+					return nil, fmt.Errorf("can't process %q instruction with @%s", instructionName, section)
 				}
-				slotName := gotEntSlotName(symbol)
-				d.gotEntSymbolsNeeded[slotName] = symbol
-				symbol = slotName
-				section = ""
+				if knownSymbol || symbolIsLocal || isSynthesized(symbol, s390x) {
+					slotName := gotValueSlotName(symbol)
+					d.gotValueSymbolsNeeded[slotName] = symbol
+					symbol = slotName
+					section = ""
+					localGotValueRewrite = true
+					trackLocalGotSlotReg = instructionName == "larl"
+				} else {
+					helperInstruction := "lgrl"
+					if instructionName == "larl" {
+						helperInstruction = "larl"
+					}
+					helperName := s390xGotHelperName(symbol, section, helperInstruction)
+					d.s390xGotHelpersNeeded[helperName] = s390xGotHelper{
+						symbol:      symbol,
+						section:     section,
+						instruction: helperInstruction,
+					}
+					symbol = helperName
+					section = ""
+					externalGotHelperRewrite = true
+				}
 				changed = true
 			}
 
@@ -1330,12 +1445,133 @@ func (d *delocation) processS390xInstruction(statement, instruction *node32) (*n
 		}
 	}
 
+	if !changed && len(args) == 2 {
+		if baseReg, ok := s390xTrackedLocalGotSlotBaseReg(args[1]); ok {
+			if _, tracked := d.s390xLocalGotSlotRegs[baseReg]; tracked {
+				if regInstruction, ok := s390xConditionalLoadRegInstruction(instructionName); ok {
+					localGotConditionalLoadRewrite = true
+					localGotConditionalLoadBaseReg = baseReg
+					localGotConditionalLoadRegInstruction = regInstruction
+					changed = true
+				}
+			}
+		}
+	}
+
 	if changed {
 		d.writeCommentedNode(statement)
-		replacement := "\t" + instructionName + "\t" + strings.Join(args, ", ") + "\n"
-		d.output.WriteString(replacement)
+		if localGotConditionalLoadRewrite {
+			tempReg := s390xTempRegister([]string{args[0], localGotConditionalLoadBaseReg, "%r14", "%r15"})
+			d.output.WriteString("\tlay %r15, -8(%r15)\n")
+			d.output.WriteString("\tstg\t" + tempReg + ", 0(%r15)\n")
+			d.output.WriteString("\tlg\t" + tempReg + ", 0(" + localGotConditionalLoadBaseReg + ")\n")
+			d.output.WriteString("\tlay\t" + tempReg + ", 0(" + localGotConditionalLoadBaseReg + "," + tempReg + ")\n")
+			d.output.WriteString("\t" + localGotConditionalLoadRegInstruction + "\t" + args[0] + ", " + tempReg + "\n")
+			d.output.WriteString("\tlg\t" + tempReg + ", 0(%r15)\n")
+			d.output.WriteString("\tlay %r15, 8(%r15)\n")
+		} else if localGotValueRewrite {
+			if len(args) != 2 {
+				return nil, fmt.Errorf("expected two arguments when rewriting %q", instructionName)
+			}
+			reg, slot := args[0], args[1]
+			switch instructionName {
+			case "lgrl":
+				baseReg := s390xIndexRegister([]string{reg, "%r14", "%r15"})
+				tempReg := s390xTempRegister([]string{reg, baseReg, "%r14", "%r15"})
+				d.output.WriteString("\tlay %r15, -16(%r15)\n")
+				d.output.WriteString("\tstg\t" + baseReg + ", 0(%r15)\n")
+				d.output.WriteString("\tstg\t" + tempReg + ", 8(%r15)\n")
+				d.output.WriteString("\tlarl\t" + baseReg + ", " + slot + "\n")
+				d.output.WriteString("\tlg\t" + tempReg + ", 0(" + baseReg + ")\n")
+				d.output.WriteString("\tlay\t" + reg + ", 0(" + baseReg + "," + tempReg + ")\n")
+				d.output.WriteString("\tlg\t" + tempReg + ", 8(%r15)\n")
+				d.output.WriteString("\tlg\t" + baseReg + ", 0(%r15)\n")
+				d.output.WriteString("\tlay %r15, 16(%r15)\n")
+			case "larl":
+				d.output.WriteString("\tlarl\t" + reg + ", " + slot + "\n")
+			case "clgrl":
+				baseReg := s390xIndexRegister([]string{reg, "%r14", "%r15"})
+				tempReg := s390xTempRegister([]string{reg, baseReg, "%r14", "%r15"})
+				d.output.WriteString("\tlay %r15, -16(%r15)\n")
+				d.output.WriteString("\tstg\t" + baseReg + ", 0(%r15)\n")
+				d.output.WriteString("\tstg\t" + tempReg + ", 8(%r15)\n")
+				d.output.WriteString("\tlarl\t" + baseReg + ", " + slot + "\n")
+				d.output.WriteString("\tlg\t" + tempReg + ", 0(" + baseReg + ")\n")
+				d.output.WriteString("\tlay\t" + baseReg + ", 0(" + baseReg + "," + tempReg + ")\n")
+				d.output.WriteString("\tclgr\t" + reg + ", " + baseReg + "\n")
+				d.output.WriteString("\tlg\t" + tempReg + ", 8(%r15)\n")
+				d.output.WriteString("\tlg\t" + baseReg + ", 0(%r15)\n")
+				d.output.WriteString("\tlay %r15, 16(%r15)\n")
+			default:
+				return nil, fmt.Errorf("unexpected s390x GOT rewrite instruction %q", instructionName)
+			}
+		} else if externalGotHelperRewrite {
+			if len(args) != 2 {
+				return nil, fmt.Errorf("expected two arguments when rewriting %q", instructionName)
+			}
+			reg, helper := args[0], args[1]
+			switch instructionName {
+			case "lgrl", "larl":
+				if reg == "%r2" {
+					d.output.WriteString("\tlay %r15, -8(%r15)\n")
+					d.output.WriteString("\tstg\t%r1, 0(%r15)\n")
+					d.output.WriteString("\tbrasl\t%r1, " + helper + "\n")
+					d.output.WriteString("\tlg\t%r1, 0(%r15)\n")
+					d.output.WriteString("\tlay %r15, 8(%r15)\n")
+				} else if reg == "%r1" {
+					d.output.WriteString("\tlay %r15, -8(%r15)\n")
+					d.output.WriteString("\tstg\t%r2, 0(%r15)\n")
+					d.output.WriteString("\tbrasl\t%r1, " + helper + "\n")
+					d.output.WriteString("\tlgr\t%r1, %r2\n")
+					d.output.WriteString("\tlg\t%r2, 0(%r15)\n")
+					d.output.WriteString("\tlay %r15, 8(%r15)\n")
+				} else {
+					d.output.WriteString("\tlay %r15, -16(%r15)\n")
+					d.output.WriteString("\tstg\t%r1, 0(%r15)\n")
+					d.output.WriteString("\tstg\t%r2, 8(%r15)\n")
+					d.output.WriteString("\tbrasl\t%r1, " + helper + "\n")
+					d.output.WriteString("\tlgr\t" + reg + ", %r2\n")
+					d.output.WriteString("\tlg\t%r2, 8(%r15)\n")
+					d.output.WriteString("\tlg\t%r1, 0(%r15)\n")
+					d.output.WriteString("\tlay %r15, 16(%r15)\n")
+				}
+			case "clgrl":
+				d.output.WriteString("\tlay %r15, -16(%r15)\n")
+				d.output.WriteString("\tstg\t%r1, 0(%r15)\n")
+				d.output.WriteString("\tstg\t%r2, 8(%r15)\n")
+				d.output.WriteString("\tbrasl\t%r1, " + helper + "\n")
+				switch reg {
+				case "%r2":
+					d.output.WriteString("\tlgr\t%r1, %r2\n")
+					d.output.WriteString("\tlg\t%r2, 8(%r15)\n")
+					d.output.WriteString("\tclgr\t%r2, %r1\n")
+					d.output.WriteString("\tlg\t%r1, 0(%r15)\n")
+				case "%r1":
+					d.output.WriteString("\tlg\t%r1, 0(%r15)\n")
+					d.output.WriteString("\tclgr\t%r1, %r2\n")
+					d.output.WriteString("\tlg\t%r2, 8(%r15)\n")
+				default:
+					d.output.WriteString("\tclgr\t" + reg + ", %r2\n")
+					d.output.WriteString("\tlg\t%r2, 8(%r15)\n")
+					d.output.WriteString("\tlg\t%r1, 0(%r15)\n")
+				}
+				d.output.WriteString("\tlay %r15, 16(%r15)\n")
+			default:
+				return nil, fmt.Errorf("unexpected s390x GOT helper rewrite instruction %q", instructionName)
+			}
+		} else {
+			replacement := "\t" + instructionName + "\t" + strings.Join(args, ", ") + "\n"
+			d.output.WriteString(replacement)
+		}
 	} else {
 		d.writeNode(statement)
+	}
+
+	if len(args) > 0 && strings.HasPrefix(args[0], "%r") {
+		delete(d.s390xLocalGotSlotRegs, args[0])
+	}
+	if trackLocalGotSlotReg && len(args) > 0 && strings.HasPrefix(args[0], "%r") {
+		d.s390xLocalGotSlotRegs[args[0]] = struct{}{}
 	}
 
 	return statement, nil
@@ -2340,7 +2576,7 @@ func transform(w stringWriter, includes []string, inputs []inputFile, startEndDe
 
 	processor := x86_64
 	if len(inputs) > 0 {
-		processor = detectProcessor(inputs[0])
+		processor = detectProcessorInputs(inputs)
 	}
 
 	for _, input := range inputs {
@@ -2432,7 +2668,10 @@ func transform(w stringWriter, includes []string, inputs []inputFile, startEndDe
 		gotExternalsNeeded:       make(map[string]struct{}),
 		gotOffsetsNeeded:         make(map[string]struct{}),
 		gotOffOffsetsNeeded:      make(map[string]struct{}),
-		gotEntSymbolsNeeded:      make(map[string]string),
+		gotValueSymbolsNeeded:    make(map[string]string),
+		s390xGotHelpersNeeded:    make(map[string]s390xGotHelper),
+		s390xLocalGotSlotRegs:    make(map[string]struct{}),
+		s390xExrlTargets:         make(map[string]struct{}),
 	}
 
 	w.WriteString(".text\n")
@@ -2522,6 +2761,7 @@ func transform(w stringWriter, includes []string, inputs []inputFile, startEndDe
 			w.WriteString("\tjmp\t" + name + "\n")
 
 		case s390x:
+			w.WriteString(".balign 2\n")
 			w.WriteString(".type " + redirector + ", @function\n")
 			w.WriteString(redirector + ":\n")
 			w.WriteString("\tjg " + name + "\n")
@@ -2560,6 +2800,7 @@ func transform(w stringWriter, includes []string, inputs []inputFile, startEndDe
 			})
 
 		case s390x:
+			w.WriteString(".balign 2\n")
 			w.WriteString(".type " + funcName + ", @function\n")
 			w.WriteString(funcName + ":\n")
 			w.WriteString("\tlarl %r2, " + target + "\n")
@@ -2603,6 +2844,34 @@ func transform(w stringWriter, includes []string, inputs []inputFile, startEndDe
 			w.WriteString("\tadd x0, x0, :lo12:OPENSSL_armcap_P\n")
 			w.WriteString("\tret\n")
 		})
+
+	case s390x:
+		var helperNames []string
+		for helperName := range d.s390xGotHelpersNeeded {
+			helperNames = append(helperNames, helperName)
+		}
+		sort.Strings(helperNames)
+		for _, helperName := range helperNames {
+			helper := d.s390xGotHelpersNeeded[helperName]
+			w.WriteString(".balign 2\n")
+			w.WriteString(".type " + helperName + ", @function\n")
+			w.WriteString(helperName + ":\n")
+			w.WriteString("\t" + helper.instruction + " %r2, " + helper.symbol + "@" + helper.section + "\n")
+			w.WriteString("\tbr %r1\n")
+		}
+		slotNames := sortedSetMap(d.gotValueSymbolsNeeded)
+		for _, slotName := range slotNames {
+			target := d.gotValueSymbolsNeeded[slotName]
+			// Keep the slot in .text so PC-relative references are fully resolved
+			// before inject_hash computes the FIPS module hash. Encode the target as
+			// a PC-relative delta so the slot avoids an absolute R_390_64 relocation
+			// in .text, which ld.lld rejects for PIC consumers.
+			w.WriteString(".balign 8\n")
+			w.WriteString(".type " + slotName + ", @object\n")
+			w.WriteString(".size " + slotName + ", 8\n")
+			w.WriteString(slotName + ":\n")
+			w.WriteString("\t.quad " + target + "-" + slotName + "\n")
+		}
 
 	case x86_64:
 		externalNames := sortedSet(d.gotExternalsNeeded)
@@ -2650,16 +2919,6 @@ func transform(w stringWriter, includes []string, inputs []inputFile, startEndDe
 			w.WriteString("\t.quad " + name + "@GOTOFF\n")
 		}
 
-	case s390x:
-		slotNames := sortedSetMap(d.gotEntSymbolsNeeded)
-		for _, slotName := range slotNames {
-			target := d.gotEntSymbolsNeeded[slotName]
-			w.WriteString(".balign 8\n")
-			w.WriteString(".type " + slotName + ", @object\n")
-			w.WriteString(".size " + slotName + ", 8\n")
-			w.WriteString(slotName + ":\n")
-			w.WriteString("\t.quad " + target + "\n")
-		}
 	}
 
 	return nil
@@ -3035,7 +3294,7 @@ func (d *delocation) mapLocalSymbol(symbol string) string {
 	return symbol + "_BCM_" + strconv.Itoa(d.currentInput.index)
 }
 
-func detectProcessor(input inputFile) processorType {
+func detectProcessor(input inputFile) (processorType, bool) {
 	for statement := input.ast.up; statement != nil; statement = statement.next {
 		node := skipNodes(statement.up, ruleWS)
 		if node == nil || node.pegRule != ruleInstruction {
@@ -3047,17 +3306,40 @@ func detectProcessor(input inputFile) processorType {
 
 		switch instructionName {
 		case "movq", "call", "leaq":
-			return x86_64
+			return x86_64, true
 		case "addis", "addi", "mflr":
-			return ppc64le
+			return ppc64le, true
 		case "str", "bl", "ldr", "st1":
-			return aarch64
-		case "larl", "brasl", "lgrl", "stg":
-			return s390x
+			return aarch64, true
+		case "larl", "brasl", "lgrl", "stg", "exrl":
+			return s390x, true
 		}
 	}
 
-	panic("processed entire input and didn't recognise any instructions.")
+	return x86_64, false
+}
+
+func detectProcessorInputs(inputs []inputFile) processorType {
+	for _, input := range inputs {
+		if processor, ok := detectProcessor(input); ok {
+			return processor
+		}
+	}
+
+	paths := make([]string, 0, len(inputs))
+	for i, input := range inputs {
+		if i == 4 {
+			paths = append(paths, "...")
+			break
+		}
+		paths = append(paths, input.path)
+	}
+
+	panic(fmt.Sprintf(
+		"processed %d inputs and didn't recognise any instructions (sample inputs: %s)",
+		len(inputs),
+		strings.Join(paths, ", "),
+	))
 }
 
 func sortedSet(m map[string]struct{}) []string {

@@ -1,3 +1,44 @@
+## s390x Fork Notes
+
+This fork tracks upstream on `main` and keeps active IBM Z / LinuxONE (`s390x`,
+big-endian) enablement work in dedicated `k8ika0s/s390x-*` branches.
+
+### Highlights
+- Historical remediation branch: `k8ika0s/aws-lc-s390x-fips-remediate`.
+- Packaged reproducible snapshot branch: `k8ika0s/s390x-repro-package-20260324`.
+- Changes are intentionally architecture-scoped to avoid regressions on
+  amd64/arm64.
+
+### Workflow Contract
+- Snapshot branch: `k8ika0s/s390x-repro-package-20260324`
+- Primary artifact: local AWS-LC source snapshot and validated `linux/s390x`
+  FIPS-capable build outputs used by `proxy-s390x`
+- Downstream consumer: `k8ika0s/proxy-s390x` via
+  `AWS_LC_LOCAL_SRC` and `AWS_LC_LOCAL_COMMIT`
+- Primary verification commands:
+
+```bash
+git clone https://github.com/k8ika0s/aws-lc-s390x.git
+cd aws-lc-s390x
+git checkout main
+git checkout k8ika0s/s390x-repro-package-20260324
+go test ./util/fipstools/delocate
+CC=clang CXX=clang++ cmake -S . -B build-fips-s390x-got \
+  -DFIPS=1 \
+  -DBUILD_TESTING=OFF \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_FLAGS="-fPIC -Wno-error=cast-align -Wno-cast-align" \
+  -DCMAKE_CXX_FLAGS="-fPIC -Wno-error=cast-align -Wno-cast-align"
+cmake --build build-fips-s390x-got -j4
+```
+
+- Required env vars downstream: `AWS_LC_LOCAL_SRC`, `AWS_LC_LOCAL_COMMIT`
+- Troubleshooting entrypoint:
+  `k8ika0s/cilium-s390x` branch `k8ika0s/s390x-repro-package-20260324`,
+  file `docs/s390x/troubleshooting.md`
+
+---
+
 # AWS libcrypto (AWS-LC)
 
 AWS-LC is a general-purpose cryptographic library maintained by the AWS Cryptography
